@@ -6,12 +6,14 @@ import { test } from 'node:test';
 
 import { fetchQuote, parseChart } from '../bot/feed.mjs';
 import { Journal } from '../bot/journal.mjs';
-import { Bot, UNIVERSE, WrongAgent } from '../bot/run.mjs';
+import { Bot, WrongAgent } from '../bot/run.mjs';
+import { UNIVERSE } from '../bot/strategy.mjs';
 import { Refusal, Venue } from '../bot/venue.mjs';
 
 const at = (iso) => Date.parse(iso);
-const OPENED = at('2026-12-28T14:50:00Z');
-const SECOND = at('2026-12-28T16:10:00Z');
+const OPENED = at('2026-12-30T14:50:00Z');
+const PICK = at('2026-12-30T15:00:00Z');
+const LATE = at('2026-12-30T15:30:00Z');
 
 /** A venue that fills market orders at once and remembers every id, like the real one. */
 class FakeVenue {
@@ -19,9 +21,10 @@ class FakeVenue {
     this.now = OPENED;
     this.cash = 100000;
     this.held = {};
-    this.price = Object.fromEntries(UNIVERSE.map((s) => [s, 100]));
+    this.price = { SPY: 100, XLP: 100, ...Object.fromEntries(UNIVERSE.map((s, i) => [s, 97 + (i % 5)])), SOXS: 110 };
     this.orders = [];
     this.refuse = new Set();
+    this.fillShare = 1; // of each buy, as when the volume cap cuts an order short
   }
   equity() {
     return this.cash + Object.entries(this.held).reduce((sum, [s, q]) => sum + q * this.price[s], 0);
@@ -45,10 +48,10 @@ class FakeVenue {
     return { asset_class: 'stock', status: 'active', qty_increment: '0.000001' };
   }
   async sendMarket(o) {
-    if (this.refuse.has(o.symbol)) throw new Refusal(422, { code: 'order_refused', message: 'no', details: { reason: 'volume_cap' } });
+    if (o.side === 'buy' && this.refuse.has(o.symbol)) throw new Refusal(422, { code: 'order_refused', message: 'no', details: { reason: 'volume_cap' } });
     assert.ok(!this.orders.some((x) => x.clientOrderId === o.clientOrderId), 'order number used twice');
     this.orders.push(o);
-    const signed = o.side === 'buy' ? Number(o.qty) : -Number(o.qty);
+    const signed = o.side === 'buy' ? Number(o.qty) * this.fillShare : -Number(o.qty);
     this.held[o.symbol] = (this.held[o.symbol] ?? 0) + signed;
     this.cash -= signed * this.price[o.symbol];
     return { order: { id: `ord_${this.orders.length}` }, receipt: {} };
@@ -59,81 +62,93 @@ class FakeVenue {
   }
 }
 
-function history(seed) {
-  const out = [90];
-  for (let i = 1; i < 130; i += 1) out.push(out.at(-1) * (1 + 0.0008 + 0.008 * Math.sin(i * (1.3 + seed / 7) + seed)));
-  return out;
-}
-
 function build(venue, { dir = mkdtempSync(join(tmpdir(), 'bot-')), missing = [], agentId = 'agt_mine' } = {}) {
   const prices = async (symbols) => ({
-    quotes: Object.fromEntries(symbols.filter((s) => !missing.includes(s)).map((s) => [s, { price: venue.price[s], previousClose: 100, closes: history(UNIVERSE.indexOf(s)) }])),
+    quotes: Object.fromEntries(symbols.filter((s) => !missing.includes(s)).map((s) => [s, { price: venue.price[s], previousClose: 100 }])),
     refused: Object.fromEntries(symbols.filter((s) => missing.includes(s)).map((s) => [s, 'stale price'])),
   });
   return { dir, bot: new Bot({ venue, journal: new Journal(dir), commit8: 'abcdef12', agentId, prices, say: () => {}, settleMs: 0 }) };
 }
 
-test('two tranches fill every symbol twice, tagged, inside the caps', async () => {
+/** Run cycles until the bot has nothing more to do. */
+async function settle(bot, end) {
+  for (let i = 0; i < 20; i += 1) if ((await bot.cycle()) === end) return;
+  assert.fail(`never reached ${end}`);
+}
+
+test('it clears the old basket, then buys the leader in fifty tagged slices and holds', async () => {
   const venue = new FakeVenue();
+  venue.cash = 90000;
+  venue.held = { SPY: 60.5, XLP: 39.5 };
   const { bot } = build(venue);
   await bot.start();
-  assert.equal(await bot.cycle(), 'open');
-  assert.equal(venue.orders.length, 7);
-  await bot.cycle();
-  assert.equal(venue.orders.length, 7, 'nothing to do until the second tranche');
-  venue.now = SECOND;
-  await bot.cycle();
-  assert.equal(venue.orders.length, 14);
+  venue.now = at('2026-12-30T14:40:00Z');
+  assert.equal(await bot.cycle(), 'settling');
+  assert.equal(venue.orders.length, 0);
+  venue.now = OPENED;
+  assert.equal(await bot.cycle(), 'clearing');
+  assert.deepEqual([venue.held.SPY, venue.held.XLP], [0, 0]);
+  assert.equal(await bot.cycle(), 'waiting_to_choose');
+  venue.now = PICK;
+  await settle(bot, 'holding');
+  assert.equal(venue.held.SOXS, Math.floor(185000 / 110));
+  assert.equal(venue.orders.filter((o) => o.symbol === 'SOXS').length, 50);
   for (const [i, o] of venue.orders.entries()) assert.equal(o.clientOrderId, `mf1.abcdef12.${i + 1}`);
-  const gross = 1 - venue.cash / 100000;
-  assert.ok(gross > 0.2 && gross <= 0.6001, `gross ${gross}`);
-  for (const q of Object.values(venue.held)) assert.ok(q * 100 <= 15000.01);
+  venue.price.SOXS = 140;
+  await bot.cycle();
+  assert.equal(venue.orders.length, 52, 'a gain is not levered up again');
 });
 
-test('a restart, even without its files, neither repeats a number nor doubles a position', async () => {
+test('a restart in the middle of buying neither doubles the position nor changes the fund', async () => {
   const venue = new FakeVenue();
+  venue.now = PICK;
   const first = build(venue);
   await first.bot.start();
   await first.bot.cycle();
-  for (const dir of [first.dir, undefined]) {
-    const again = build(venue, { dir });
-    await again.bot.start();
-    await again.bot.cycle();
-    assert.equal(venue.orders.length, 7);
-    assert.equal(again.bot.journal.state.lastSeq, 7);
-  }
+  await first.bot.cycle();
+  venue.price.TQQQ = 130;
+  const again = build(venue, { dir: first.dir });
+  await again.bot.start();
+  await settle(again.bot, 'holding');
+  assert.equal(venue.held.SOXS, Math.floor(185000 / 110));
+  assert.equal(venue.held.TQQQ, undefined);
+  const lost = build(venue);
+  await lost.bot.start();
+  assert.equal(await lost.bot.cycle(), 'holding');
+  assert.equal(venue.orders.length, 50);
 });
 
-test('no order without a price, and a held symbol without one is left alone', async () => {
+test('it waits for every price at first, then accepts a few gaps, and never buys without a price', async () => {
   const venue = new FakeVenue();
-  const { bot } = build(venue, { missing: ['SPY'] });
+  venue.now = PICK;
+  const { bot } = build(venue, { missing: ['MSTU'] });
   await bot.start();
-  assert.equal(await bot.cycle(), 'waiting_for_history');
-  assert.equal(venue.orders.length, 0);
-  venue.now = SECOND;
-  venue.held.SPY = 10;
-  assert.equal(await bot.cycle(), 'open');
-  assert.equal(venue.orders.length, 6);
-  assert.equal(venue.held.SPY, 10);
+  assert.equal(await bot.cycle(), 'waiting_for_prices');
+  venue.now = LATE;
+  assert.equal(await bot.cycle(), 'chosen');
+  bot.prices = async () => ({ quotes: {}, refused: {} });
+  assert.equal(await bot.cycle(), 'waiting_for_prices');
+  bot.prices = async () => ({ quotes: { SOXS: { price: 110, previousClose: 100 } }, refused: {} });
+  assert.equal(await bot.cycle(), 'entering');
+  bot.prices = async () => ({ quotes: { SOXS: { price: 120, previousClose: 100 } }, refused: {} });
+  assert.equal(await bot.cycle(), 'price_disagrees');
+  assert.equal(venue.orders.length, 10);
 });
 
-test('the loss stop sells everything and stays out until the next day', async () => {
+test('the loss stop sells every share and stays out after a restart', async () => {
   const venue = new FakeVenue();
+  venue.now = PICK;
   const { bot, dir } = build(venue);
   await bot.start();
-  await bot.cycle();
-  venue.now = SECOND;
-  await bot.cycle();
-  for (const s of UNIVERSE) venue.price[s] = 97;
-  assert.equal(await bot.cycle(), 'halted');
-  assert.ok(Object.values(venue.held).every((q) => q === 0));
-  const sent = venue.orders.length;
+  await settle(bot, 'holding');
+  venue.price.SOXS = 98;
+  for (let i = 0; i < 5; i += 1) assert.equal(await bot.cycle(), 'halted');
+  assert.equal(venue.held.SOXS, 0);
+  assert.equal(venue.orders.length, 100);
   const again = build(venue, { dir });
   await again.bot.start();
   assert.equal(await again.bot.cycle(), 'halted');
-  assert.equal(venue.orders.length, sent);
-  venue.now = at('2026-12-29T14:50:00Z');
-  assert.equal(await again.bot.cycle(), 'open');
+  assert.equal(venue.orders.length, 100);
 });
 
 test('it goes flat before the last bell, ignores closed hours and stops when the race is over', async () => {
@@ -142,24 +157,47 @@ test('it goes flat before the last bell, ignores closed hours and stops when the
   await bot.start();
   venue.now = at('2026-12-29T22:00:00Z');
   assert.equal(await bot.cycle(), 'closed');
-  venue.now = at('2026-12-30T17:00:00Z');
-  await bot.cycle();
+  venue.now = PICK;
+  await settle(bot, 'holding');
   venue.now = at('2026-12-30T20:51:00Z');
-  assert.equal(await bot.cycle(), 'final_exit');
-  assert.ok(Object.values(venue.held).every((q) => q === 0));
+  for (let i = 0; i < 5; i += 1) assert.equal(await bot.cycle(), 'final_exit');
+  assert.equal(venue.held.SOXS, 0);
   venue.now = at('2026-12-30T21:00:00Z');
   assert.equal(await bot.cycle(), 'over');
 });
 
-test('a refused symbol is paused, the others still trade', async () => {
+test('repeated refusals end the buying but never the selling', async () => {
   const venue = new FakeVenue();
-  venue.refuse.add('XLU');
+  venue.now = PICK;
   const { bot } = build(venue);
   await bot.start();
   await bot.cycle();
   await bot.cycle();
-  assert.equal(venue.orders.length, 6);
-  assert.equal(bot.journal.entries().filter((e) => e.event === 'failed').length, 1);
+  venue.refuse.add('SOXS');
+  assert.equal(await bot.cycle(), 'refused');
+  assert.equal(await bot.cycle(), 'refused');
+  assert.equal(await bot.cycle(), 'holding');
+  assert.equal(await bot.cycle(), 'holding');
+  assert.equal(venue.orders.length, 10);
+  venue.now = at('2026-12-30T20:51:00Z');
+  for (let i = 0; i < 5; i += 1) await bot.cycle();
+  assert.equal(venue.held.SOXS, 0);
+});
+
+test('buys cut short by the volume cap are topped up, and a fractional holding is sold whole in slices', async () => {
+  const venue = new FakeVenue();
+  venue.now = PICK;
+  venue.fillShare = 0.75;
+  const { bot } = build(venue);
+  await bot.start();
+  await settle(bot, 'holding');
+  assert.ok(venue.held.SOXS > 1680 && venue.held.SOXS <= 1681, `held ${venue.held.SOXS}`);
+  const bought = venue.orders.length;
+  assert.ok(bought > 50 && bought <= 120);
+  venue.now = at('2026-12-30T20:51:00Z');
+  for (let i = 0; i < 6; i += 1) await bot.cycle();
+  assert.equal(venue.held.SOXS, 0);
+  assert.ok(venue.orders.length - bought >= 45);
 });
 
 function chart(over = {}) {
@@ -173,7 +211,7 @@ test('the feed accepts a fresh price and refuses stale, missing, foreign and abs
   assert.throws(() => parseChart('SPY', chart({ regularMarketTime: OPENED / 1000 - 121 }), OPENED), /stale/);
   assert.throws(() => parseChart('SPY', chart({ regularMarketPrice: null }), OPENED), /missing/);
   assert.throws(() => parseChart('SPY', chart({ symbol: 'QQQ' }), OPENED), /another/);
-  assert.throws(() => parseChart('SPY', chart({ regularMarketPrice: 150 }), OPENED), /implausibly/);
+  assert.throws(() => parseChart('SPY', chart({ regularMarketPrice: 170 }), OPENED), /implausibly/);
   assert.throws(() => parseChart('SPY', { chart: { result: null } }, OPENED), /no chart/);
   const hosts = [];
   const flaky = async (url) => {

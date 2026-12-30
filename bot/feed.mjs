@@ -10,7 +10,7 @@ const HOSTS = ['https://query1.finance.yahoo.com', 'https://query2.finance.yahoo
 export const FRESHNESS = {
   maxAgeMs: 120_000, // the last trade may be at most this old
   maxFutureMs: 30_000,
-  maxDayMove: 0.2, // a bigger jump from the previous close is treated as bad data
+  maxDayMove: 0.6, // a bigger jump is treated as bad data; leveraged funds do move 20% and more
   maxHistoryGapDays: 5, // the last completed close must be this recent
 };
 

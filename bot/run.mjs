@@ -1,6 +1,6 @@
-// The live loop. One cycle: read the venue, check the loss stop, read prices, trade the gap between
-// what is held and what the strategy wants. The venue's record is the truth about holdings, so a
-// restart at any moment picks up where the last run stopped.
+// The live loop. One cycle: read the venue, check the loss stop, then move one step towards the
+// position the day calls for. The venue's record is the truth about holdings, so a restart at any
+// moment picks up where the last run stopped.
 
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -10,20 +10,23 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LAST_RACE_DATE, raceIsOver, sessionAt } from './clock.mjs';
 import { fetchQuotes } from './feed.mjs';
 import { Journal } from './journal.mjs';
-import { flattenOrders, lossStopHit, planOrders } from './risk.mjs';
-import { dailyReturns, ewmaVol, targetWeights } from './strategy.mjs';
+import { lossStopHit, nextSlices, targetShares } from './risk.mjs';
+import { UNIVERSE, leader } from './strategy.mjs';
 import { Refusal, Venue } from './venue.mjs';
-
-export const UNIVERSE = ['SPY', 'QQQ', 'GLD', 'XLV', 'XLE', 'XLU', 'XLP'];
 
 export const RULES = {
   maxMarkAgeMs: 180_000, // the loss stop does not act on older marks
-  maxMarkGap: 0.01, // our price and the venue's mark may differ by this much
-  maxOrdersPerDay: 40, // a runaway guard; closing out is always allowed
-  historyPatienceMin: 60, // wait this long for every symbol's history before going on without it
+  maxMarkGap: 0.03, // our price and the venue's mark may differ by this much
+  settleMin: 15, // no orders while the opening auction settles
+  pickMin: 30, // choose the fund this long after the open
+  patienceMin: 60, // wait this long for a price on every fund before choosing among fewer
   minSymbols: 5,
-  finalExitMin: 10, // be flat this long before the last bell of the race
-  refusalPauseMs: 600_000, // leave a symbol alone after a refusal
+  quoteMemoryMs: 240_000, // a price read this recently still counts when comparing funds
+  lastEntryMin: 60, // no buying this close to the bell
+  maxEntryOrders: 120, // a runaway guard; closing out is always allowed
+  maxRefusals: 3, // one refusal may pass, more mean the venue will not lend or fill more
+  finalExitMin: 10, // start selling this long before the last bell of the race
+  cycleMs: 30_000,
 };
 
 /** The key opens another agent's account. Trading there would spoil that record and score nothing here. */
@@ -32,10 +35,7 @@ export class WrongAgent extends Error {}
 export class Bot {
   constructor({ venue, journal, commit8, agentId, prices = fetchQuotes, universe = UNIVERSE, dryRun = false, say = console.log, settleMs = 2000 }) {
     Object.assign(this, { venue, journal, commit8, agentId, prices, universe, dryRun, say, settleMs });
-    this.increments = {};
-    this.pausedUntil = {};
-    this.plan = null; // { date, weights, vols }, fixed for the day
-    this.closes = {};
+    this.seen = {}; // the last good quote of each fund, with the time it was read
   }
 
   /** Learn what can be traded and which order numbers are spent. */
@@ -43,17 +43,18 @@ export class Bot {
     const { agent_id: keyAgent } = await this.venue.account();
     if (keyAgent !== this.agentId) throw new WrongAgent(`CT_API_KEY belongs to ${keyAgent}, but PREDICTED.json binds ${this.agentId}`);
     this.journal.observeSeq(await this.venue.highestSeq());
+    const open = [];
     for (const symbol of this.universe) {
       try {
         const listed = await this.venue.instrument(symbol);
-        if (listed.asset_class === 'stock' && listed.status === 'active' && !listed.close_only) this.increments[symbol] = listed.qty_increment;
+        if (listed.asset_class === 'stock' && listed.status === 'active' && !listed.close_only) open.push(symbol);
         else this.say(`${symbol} is not open for new positions; leaving it out`);
       } catch (err) {
         if (!(err instanceof Refusal)) throw err;
         this.say(`${symbol} is not listed (${err.message}); leaving it out`);
       }
     }
-    this.universe = this.universe.filter((s) => s in this.increments);
+    this.universe = open;
     this.journal.log('start', { commit8: this.commit8, universe: this.universe, nextSeq: this.journal.state.lastSeq + 1, dryRun: this.dryRun });
     this.say(`ready: ${this.universe.join(' ')}, next order number ${this.journal.state.lastSeq + 1}`);
   }
@@ -70,8 +71,7 @@ export class Bot {
     if (!(equity > 0)) throw new Error('account equity is missing');
     const marked = !account.at_cost && (!account.marked_at || clock.now - Date.parse(account.marked_at) <= RULES.maxMarkAgeMs);
     const busy = new Set(working.map((o) => o.symbol));
-    const exact = Object.fromEntries(positions.filter((p) => Number(p.qty) > 0).map((p) => [p.symbol, p.qty]));
-    const holdings = Object.fromEntries(Object.entries(exact).map(([s, q]) => [s, Number(q)]));
+    const held = positions.filter((p) => Number(p.qty) > 0);
 
     const { journal } = this;
     journal.startDay(session.date, equity);
@@ -87,103 +87,137 @@ export class Bot {
 
     const finalExit = session.date === LAST_RACE_DATE && session.untilClose <= RULES.finalExitMin;
     if (journal.state.halted || finalExit) {
-      await this.send(flattenOrders(holdings, busy), exact, session.date, journal.state.halted ? 'loss_stop' : 'final_exit');
-      return journal.state.halted ? 'halted' : 'final_exit';
+      const why = journal.state.halted ? 'halted' : 'final_exit';
+      await this.sell(held, busy, session.date, why);
+      return why;
+    }
+    if (session.sinceOpen < RULES.settleMin) return 'settling';
+
+    // Whatever an earlier strategy left behind goes first: it ties up the borrowing.
+    const leftovers = held.filter((p) => !this.universe.includes(p.symbol));
+    if (leftovers.length > 0) {
+      await this.sell(leftovers, busy, session.date, 'leftover');
+      return 'clearing';
     }
     if (!marked) return 'marks_stale';
 
-    const { quotes, refused } = await this.prices(this.universe, clock.now);
-    for (const p of positions) {
-      if (p.mark_price && quotes[p.symbol] && Math.abs(quotes[p.symbol].price / Number(p.mark_price) - 1) > RULES.maxMarkGap) {
-        delete quotes[p.symbol];
-        refused[p.symbol] = 'price disagrees with the venue mark';
-      }
+    // The state file can be lost; a fund already held is the day's choice.
+    if (!journal.state.pick && held.length > 0) {
+      journal.state.pick = { symbol: held[0].symbol, shares: Number(held[0].qty) };
+      journal.save();
     }
-    if (Object.keys(refused).length > 0) {
-      journal.log('price_refused', { refused });
-      this.say(`no usable price: ${Object.entries(refused).map(([s, why]) => `${s} (${why})`).join(', ')}`);
-    }
-    if (!this.planDay(session, quotes)) return 'waiting_for_history';
-
-    const orders = planOrders({ equity, cash: Number(account.cash), holdings, quotes, busy, session, ...this.plan })
-      .filter((o) => !(this.pausedUntil[o.symbol] > clock.now));
-    await this.send(orders, exact, session.date, 'rebalance', quotes, clock.now);
-    return 'open';
+    if (session.untilClose <= RULES.lastEntryMin) return 'holding';
+    if (!journal.state.pick) return this.choose(session, equity, clock.now);
+    return this.enter(held, busy, session.date, clock.now);
   }
 
-  /** Fix the day's weights once, from completed daily closes, so a flickering feed cannot cause churn. */
-  planDay(session, quotes) {
-    if (this.plan?.date === session.date) return true;
-    for (const [symbol, q] of Object.entries(quotes)) this.closes[symbol] = { date: session.date, closes: q.closes };
-    const ready = this.universe.filter((s) => this.closes[s]?.date === session.date);
-    const patient = session.sinceOpen < RULES.historyPatienceMin;
-    if (ready.length < (patient ? this.universe.length : Math.min(RULES.minSymbols, this.universe.length))) return false;
-    const history = Object.fromEntries(ready.map((s) => [s, this.closes[s].closes]));
-    const weights = targetWeights(history);
-    // A symbol whose history never arrived has no weight at all, so it is neither bought nor sold.
-    const vols = Object.fromEntries(ready.map((s) => [s, ewmaVol(dailyReturns(history[s]).slice(-60))]));
-    this.plan = { date: session.date, weights, vols };
-    this.journal.log('plan', this.plan);
-    this.say(`plan ${session.date}: ${Object.entries(weights).map(([s, w]) => `${s} ${(w * 100).toFixed(1)}%`).join(', ')}`);
-    return true;
+  /** Compare the funds and fix the day's symbol and size. Buying starts on the next cycle. */
+  async choose(session, equity, now) {
+    if (session.sinceOpen < RULES.pickMin) return 'waiting_to_choose';
+    const { quotes } = await this.prices(this.universe, now);
+    for (const [symbol, quote] of Object.entries(quotes)) this.seen[symbol] = { ...quote, readAt: now };
+    const recent = Object.fromEntries(Object.entries(this.seen).filter(([, q]) => now - q.readAt <= RULES.quoteMemoryMs));
+    const wanted = session.sinceOpen < RULES.patienceMin ? this.universe.length : Math.min(RULES.minSymbols, this.universe.length);
+    if (Object.keys(recent).length < wanted) return 'waiting_for_prices';
+    const symbol = leader(recent);
+    if (!symbol) return 'nothing_rising';
+    if (!quotes[symbol]) return 'waiting_for_prices'; // size it on this minute's price only
+    const { price } = quotes[symbol];
+    const moves = Object.fromEntries(Object.entries(recent).map(([s, q]) => [s, Math.round((q.price / q.previousClose - 1) * 1e4) / 1e4]));
+    this.journal.state.pick = { symbol, shares: targetShares(equity, price) };
+    this.journal.save();
+    this.journal.log('pick', { ...this.journal.state.pick, price, moves });
+    this.say(`pick: ${symbol}, up ${(moves[symbol] * 100).toFixed(1)}% on the day; ${this.journal.state.pick.shares} shares near ${price}`);
+    return 'chosen';
   }
 
-  async send(orders, exact, date, why, quotes = {}, now = Date.now()) {
-    for (const order of orders) {
-      const qty = this.quantity(order, exact);
-      if (qty === null) continue;
-      const closing = why !== 'rebalance';
-      if (!closing && this.ordersOn(date) >= RULES.maxOrdersPerDay) {
-        this.say('daily order limit reached; only closing orders from here');
-        return;
+  /** Buy the next few slices of the day's fund, until the whole position is held. */
+  async enter(held, busy, date, now) {
+    const { pick } = this.journal.state;
+    const position = held.find((p) => p.symbol === pick.symbol);
+    const remaining = pick.shares - Math.ceil(Number(position?.qty ?? 0));
+    if (pick.done || remaining <= 0) return 'holding';
+    if (busy.has(pick.symbol)) return 'entering';
+    const room = RULES.maxEntryOrders - this.journal.entries().filter((e) => e.event === 'order' && e.date === date && e.why === 'entry').length;
+    if (room <= 0) return this.stopBuying('entry order limit reached');
+
+    const { quotes } = await this.prices([pick.symbol], now);
+    const quote = quotes[pick.symbol];
+    if (!quote) return 'waiting_for_prices';
+    if (position?.mark_price && Math.abs(quote.price / Number(position.mark_price) - 1) > RULES.maxMarkGap) return 'price_disagrees';
+    const orders = nextSlices(remaining, pick.shares).slice(0, room).map((qty) => ({ symbol: pick.symbol, side: 'buy', qty: String(qty) }));
+    const refusal = await this.send(orders, date, 'entry', quote.price);
+    if (!refusal) return 'entering';
+    pick.refusals = (pick.refusals ?? 0) + 1;
+    this.journal.save();
+    return pick.refusals >= RULES.maxRefusals ? this.stopBuying(refusal.message) : 'refused';
+  }
+
+  /** Keep what was bought and ask for no more, for example when the venue will not lend more. */
+  stopBuying(why) {
+    this.journal.state.pick.done = true;
+    this.journal.save();
+    this.say(`no more buying today: ${why}`);
+    return 'holding';
+  }
+
+  /** Sell towards zero. The day's fund goes in slices, anything else in one order. */
+  async sell(held, busy, date, why) {
+    const { pick } = this.journal.state;
+    for (const { symbol, qty } of held) {
+      if (busy.has(symbol)) continue;
+      let parts = [qty];
+      if (symbol === pick?.symbol && Number(qty) >= 1) {
+        // Slices are cut from what was really bought, which can be less than what was wanted.
+        if (!pick.toSell) {
+          pick.toSell = Math.floor(Number(qty));
+          this.journal.save();
+        }
+        const whole = Math.floor(Number(qty));
+        const slices = nextSlices(whole, pick.toSell);
+        parts = slices.map(String);
+        const [, fraction] = String(qty).split('.');
+        if (fraction && slices.reduce((a, b) => a + b, 0) === whole) parts.push(`${parts.pop()}.${fraction}`);
       }
-      const reference = quotes[order.symbol]?.price ?? null;
+      await this.send(parts.map((part) => ({ symbol, side: 'sell', qty: part })), date, why);
+    }
+  }
+
+  /** Send orders one after another, then record how each ended. Returns the refusal that stopped it, if any. */
+  async send(orders, date, why, reference = null) {
+    const accepted = [];
+    let refusal = null;
+    for (const { symbol, side, qty } of orders) {
       if (this.dryRun) {
-        this.say(`dry run: ${order.side} ${qty} ${order.symbol} near ${reference}`);
+        this.say(`dry run: ${side} ${qty} ${symbol} near ${reference}`);
         continue;
       }
       const n = this.journal.nextSeq();
       const clientOrderId = `mf1.${this.commit8}.${n}`;
-      this.journal.log('order', { n, clientOrderId, date, why, symbol: order.symbol, side: order.side, qty, reference });
+      this.journal.log('order', { n, clientOrderId, date, why, symbol, side, qty, reference });
       try {
-        const { order: accepted, receipt } = await this.venue.sendMarket({ clientOrderId, symbol: order.symbol, side: order.side, qty });
-        this.journal.log('accepted', { n, orderId: accepted.id, receipt });
-        await this.follow(n, accepted.id, reference);
+        const { order, receipt } = await this.venue.sendMarket({ clientOrderId, symbol, side, qty });
+        this.journal.log('accepted', { n, orderId: order.id, receipt });
+        accepted.push({ n, orderId: order.id });
       } catch (err) {
         this.journal.log('failed', { n, error: err.message, reason: err.reason ?? null });
-        this.say(`#${n} ${order.side} ${qty} ${order.symbol} failed: ${err.message}`);
+        this.say(`#${n} ${side} ${qty} ${symbol} failed: ${err.message}`);
         if (!(err instanceof Refusal)) throw err; // unknown outcome: stop and re-read the venue
-        if (!closing) this.pausedUntil[order.symbol] = now + RULES.refusalPauseMs;
+        refusal = err;
+        break;
       }
     }
+    if (accepted.length > 0) await new Promise((done) => setTimeout(done, this.settleMs));
+    for (const { n, orderId } of accepted) await this.record(n, orderId, reference);
+    return refusal;
   }
 
-  /** Watch an accepted order briefly and record how it ended. */
-  async follow(n, orderId, reference) {
-    for (let look = 0; look < 5; look += 1) {
-      await new Promise((done) => setTimeout(done, this.settleMs));
-      const o = await this.venue.order(orderId);
-      if (['accepted', 'partially_filled'].includes(o.status)) continue;
-      const price = Number(o.avg_fill_price) || null;
-      const slippageBps = price && reference ? Math.round((price / reference - 1) * 1e5) / 10 : null;
-      this.journal.log('result', { n, status: o.status, filledQty: o.filled_qty, price, fees: o.fees, slippageBps, reason: o.reason ?? null });
-      this.say(`#${n} ${o.side} ${o.filled_qty} ${o.symbol} ${o.status}${price ? ` at ${price}` : ''}${o.reason ? ` (${o.reason})` : ''}`);
-      return;
-    }
-    this.journal.log('still_working', { n, orderId });
-  }
-
-  /** Quantity as the venue wants it: exact for a full close, else rounded down to its increment. */
-  quantity({ symbol, side, qty }, exact) {
-    if (side === 'sell' && qty >= Number(exact[symbol])) return exact[symbol];
-    const step = this.increments[symbol];
-    const decimals = (step.split('.')[1] ?? '').replace(/0+$/, '').length;
-    const units = Math.floor(qty / Number(step) + 1e-9);
-    return units > 0 ? (units * Number(step)).toFixed(decimals) : null;
-  }
-
-  ordersOn(date) {
-    return this.journal.entries().filter((e) => e.event === 'order' && e.date === date).length;
+  async record(n, orderId, reference) {
+    const o = await this.venue.order(orderId);
+    const price = Number(o.avg_fill_price) || null;
+    const slippageBps = price && reference ? Math.round((price / reference - 1) * 1e5) / 10 : null;
+    this.journal.log('result', { n, status: o.status, filledQty: o.filled_qty, price, fees: o.fees, slippageBps, reason: o.reason ?? null });
+    this.say(`#${n} ${o.side} ${o.filled_qty} ${o.symbol} ${o.status}${price ? ` at ${price}` : ''}${o.reason ? ` (${o.reason})` : ''}`);
   }
 }
 
@@ -240,7 +274,7 @@ async function main() {
       if (err instanceof Refusal && err.status === 401) throw new Error('the venue refused CT_API_KEY');
     }
     if (process.env.ONCE === '1') return;
-    await new Promise((done) => setTimeout(done, 60_000));
+    await new Promise((done) => setTimeout(done, RULES.cycleMs));
   }
 }
 

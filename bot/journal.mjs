@@ -1,11 +1,11 @@
-// Durable memory: the order counter, the day's loss-stop anchor and an append-only order log.
+// Durable memory: the order counter, the day's loss-stop anchor and choice, and an append-only order log.
 // The counter is written to disk before an order is sent, so a crash can skip a number but can
 // never use one twice.
 
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
-const EMPTY = { lastSeq: 0, day: null, anchorEquity: null, lastEquity: null, halted: false };
+const EMPTY = { lastSeq: 0, day: null, anchorEquity: null, lastEquity: null, halted: false, pick: null };
 
 export class Journal {
   constructor(dir) {
@@ -70,6 +70,7 @@ export class Journal {
     this.state.anchorEquity = this.state.lastEquity ?? equity;
     this.state.day = date;
     this.state.halted = false;
+    this.state.pick = null;
     this.save();
   }
 

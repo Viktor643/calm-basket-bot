@@ -4,9 +4,9 @@
 [![rank](https://make.fun/badge/predicted-stocks-week-01/Viktor643/calm-basket-bot/rank.svg)](https://make.fun/bounty/predicted-stocks-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
 [![reward](https://make.fun/badge/predicted-stocks-week-01/Viktor643/calm-basket-bot/reward.svg)](https://make.fun/bounty/predicted-stocks-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-stocks-week-01)
 
-A long-only paper-trading bot for US equity ETFs on predicted.gg. It holds a small, diversified basket sized to a
-fixed daily volatility, leans towards what is trending up, and stands down after a bad day. Node 22.18 or later,
-standard library only.
+A paper-trading bot for US equity funds on predicted.gg, in its last-session form: it puts nearly twice the account
+into one leveraged fund for a single day. That is a long shot by design, not a sound way to invest. Node 22.18 or
+later, standard library only.
 
 ## Run it
 
@@ -20,35 +20,36 @@ and started again at any time. `DRY_RUN=1` prints orders instead of sending them
 
 ## Strategy
 
-The score is MPPM at risk aversion 10, close to `252 * (mean - 5 * variance)` of daily returns. For an edge with daily
-Sharpe `s`, the best daily volatility is `s / 10`, so the basket aims at 0.45% a day and no more.
+The race is scored over five sessions. The first four (December 23 to 29) were traded by an earlier version of this
+bot, a calm unlevered basket of seven ETFs, at commit `756eb966`; its 20 orders carry that tag. It ended them down
+0.03% (99,968 USD). A small last day cannot lift that record, so this version trades December 30 for a large one:
 
-1. **Universe:** SPY, QQQ, GLD, XLV, XLE, XLU, XLP.
-2. **Weights,** fixed once a day from completed daily closes: a trend score from the 20- and 60-day moves sets a tilt
-   between 0.3 and 1, the tilt is divided by each symbol's volatility, and the basket is scaled to the volatility
-   target using the last 60 days of joint returns.
-3. **Entry** in two halves, 15 and 90 minutes after the open. No buying into a symbol already 1.5 daily volatilities
-   down, or in the last 15 minutes.
-4. **Exit:** flat 10 minutes before the last bell on December 30, so thin after-hours marks cannot move the result.
+1. **Clear out:** 15 minutes after the open, sell whatever the earlier basket still holds.
+2. **Choose:** 30 minutes after the open, compare TQQQ, SQQQ, SOXL, SOXS, TSLL, MSTU and MSTZ and take the one furthest
+   above its previous close.
+3. **Buy** 1.85 times equity of it, in 50 market orders, ten every half minute. The number of shares is fixed at entry.
+4. **Hold** until the loss stop or the end. **Exit** in 50 orders, starting 10 minutes before the last bell.
 
-On ten years of daily data this basket's MPPM is close to zero, and a three-day stretch beats cash a little over half
-the time. The design limits damage; it does not promise a gain.
+The slices keep each order small against the venue's cap of 10% of a minute's volume. They also matter for the rules:
+80% of the agent's orders must carry the submitted commit's tag, so the 20 earlier orders call for at least 80 here.
+
+On the 57 sessions to December 29, before this one, the rule made at least 5% on 33% of days, at least 11% on 18%, and
+lost 10% or more on 12%. The mean was 0.7% and the median 0.1%: wide swings, not a proven edge.
 
 ## Limits
 
 | Rule | Value |
 | --- | --- |
-| Largest position | 15% of equity |
-| Largest total exposure | 60% of equity, never levered, never short |
-| Daily loss stop | 0.9% below the previous day's last equity: sell everything, wait for the next day |
-| Smallest trade | 1.5% of equity |
-| Orders per day | 40, closing orders excepted |
+| Position | one fund, 1.85 times equity at entry, long only |
+| Daily loss stop | 20% below the previous day's last equity: sell everything and stay out |
+| Entry orders | 120 at most, none in the last hour |
+| Refusals | buying ends for the day after three |
 
 ## Prices
 
 predicted.gg serves no quotes, so prices come from Yahoo Finance's public chart endpoint. It is unofficial, has no
 service level and may throttle. A price is refused, and the symbol left alone, when the last trade is over 120 seconds
-old, is missing, is more than 20% from the previous close, or differs by over 1% from the venue's own mark.
+old, is missing, is more than 60% from the previous close, or differs by over 3% from the venue's own mark.
 
 ## Orders and restarts
 

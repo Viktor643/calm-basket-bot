@@ -6,17 +6,8 @@ import { test } from 'node:test';
 
 import { raceIsOver, sessionAt } from '../bot/clock.mjs';
 import { Journal } from '../bot/journal.mjs';
-import { flattenOrders, lossStopHit, planOrders } from '../bot/risk.mjs';
-import { PARAMS, dailyReturns, portfolioVol, targetWeights } from '../bot/strategy.mjs';
-
-/** Deterministic price path with a drift and a wobble. */
-function path(drift, wobble, phase = 0, days = 130) {
-  const out = [100];
-  for (let i = 1; i < days; i += 1) out.push(out.at(-1) * (1 + drift + wobble * Math.sin(i * 1.7 + phase)));
-  return out;
-}
-
-const midday = { open: true, sinceOpen: 150, untilClose: 240 };
+import { lossStopHit, nextSlices, targetShares } from '../bot/risk.mjs';
+import { leader } from '../bot/strategy.mjs';
 
 test('the clock knows regular hours, weekends, the holiday and the early close', () => {
   assert.equal(sessionAt(Date.parse('2026-12-28T14:29:00Z')).open, false);
@@ -30,44 +21,33 @@ test('the clock knows regular hours, weekends, the holiday and the early close',
   assert.equal(raceIsOver(Date.parse('2026-12-30T21:00:00Z')), true);
 });
 
-test('weights respect the symbol cap, the gross cap and the volatility target', () => {
-  const closes = { A: path(0.001, 0.01), B: path(0.0005, 0.02, 1), C: path(-0.001, 0.015, 2), D: path(0, 0.004, 3), E: path(0.001, 0.003, 4), F: path(0.001, 0.003, 5) };
-  const w = targetWeights(closes);
-  const gross = Object.values(w).reduce((a, b) => a + b, 0);
-  assert.equal(Object.keys(w).length, 6);
-  assert.ok(gross <= PARAMS.maxGrossWeight + 1e-9);
-  for (const x of Object.values(w)) assert.ok(x > 0 && x <= PARAMS.maxSymbolWeight);
-  const returns = Object.fromEntries(Object.entries(closes).map(([s, c]) => [s, dailyReturns(c).slice(-60)]));
-  assert.ok(portfolioVol(w, returns) <= PARAMS.targetDailyVol + 1e-9);
+test('the leader is the fund furthest above its previous close, and a falling board has none', () => {
+  const quotes = { A: { price: 103, previousClose: 100 }, B: { price: 21, previousClose: 20 }, C: { price: 90, previousClose: 100 } };
+  assert.equal(leader(quotes), 'B');
+  assert.equal(leader({ C: quotes.C }), null);
+  assert.equal(leader({}), null);
 });
 
-test('a rising symbol outweighs a falling one of equal volatility, and short history is refused', () => {
-  const w = targetWeights({ UP: path(0.002, 0.01), DOWN: path(-0.002, 0.01), NEW: path(0.002, 0.01, 0, 30) });
-  assert.ok(w.UP > w.DOWN && w.DOWN > 0);
-  assert.equal('NEW' in w, false);
+test('size is whole shares under the borrowing cap, and slices add up to exactly the position', () => {
+  assert.equal(targetShares(100000, 30), 6166);
+  assert.ok(targetShares(100000, 30) * 30 <= 185000);
+  let left = 6166;
+  let orders = 0;
+  while (left > 0) {
+    const slices = nextSlices(left, 6166);
+    assert.ok(slices.length <= 10 && slices.every((q) => Number.isInteger(q) && q > 0 && q <= 124));
+    left -= slices.reduce((a, b) => a + b, 0);
+    orders += slices.length;
+  }
+  assert.equal(left, 0);
+  assert.equal(orders, 50);
+  assert.deepEqual(nextSlices(3, 20), [1, 1, 1]);
+  assert.deepEqual(nextSlices(0, 6166), []);
 });
 
-test('orders: half size early, nothing without a quote, a working order or cash', () => {
-  const base = { equity: 100000, cash: 100000, holdings: {}, weights: { A: 0.1, B: 0.1, C: 0.1 }, vols: { A: 0.01, B: 0.01, C: 0.01 }, busy: new Set(['C']), quotes: { A: { price: 50, previousClose: 50 }, C: { price: 50, previousClose: 50 } } };
-  assert.deepEqual(planOrders({ ...base, session: { ...midday, sinceOpen: 5 } }), []);
-  assert.deepEqual(planOrders({ ...base, session: { ...midday, sinceOpen: 30 } }), [{ symbol: 'A', side: 'buy', qty: 100 }]);
-  assert.deepEqual(planOrders({ ...base, session: midday }), [{ symbol: 'A', side: 'buy', qty: 200 }]);
-  assert.deepEqual(planOrders({ ...base, cash: 100, session: midday }), []);
-  assert.deepEqual(planOrders({ ...base, session: { ...midday, untilClose: 10 } }), []);
-});
-
-test('orders: the brake blocks buying into a slide, and sells never exceed the holding', () => {
-  const base = { equity: 100000, cash: 100000, vols: { A: 0.01 }, busy: new Set(), session: midday };
-  assert.deepEqual(planOrders({ ...base, holdings: {}, weights: { A: 0.1 }, quotes: { A: { price: 98, previousClose: 100 } } }), []);
-  assert.deepEqual(planOrders({ ...base, holdings: { A: 200 }, weights: { A: 0 }, quotes: { A: { price: 100, previousClose: 100 } } }), [{ symbol: 'A', side: 'sell', qty: 200 }]);
-  const morning = { ...midday, sinceOpen: 30 };
-  assert.deepEqual(planOrders({ ...base, session: morning, holdings: { A: 100 }, weights: { A: 0.1 }, quotes: { A: { price: 100, previousClose: 100 } } }), []);
-});
-
-test('the loss stop triggers at its limit and flattens only what is held and idle', () => {
-  assert.equal(lossStopHit(99101, 100000), false);
-  assert.equal(lossStopHit(99100, 100000), true);
-  assert.deepEqual(flattenOrders({ A: 5, B: 0, C: 2 }, new Set(['C'])), [{ symbol: 'A', side: 'sell', qty: 5 }]);
+test('the loss stop triggers at its limit', () => {
+  assert.equal(lossStopHit(80001, 100000), false);
+  assert.equal(lossStopHit(80000, 100000), true);
 });
 
 test('the journal never reuses a number, even when its state file is lost', () => {
@@ -90,10 +70,13 @@ test('the day anchor survives a restart and includes the overnight gap', () => {
   const j = new Journal(dir);
   j.startDay('2026-12-28', 100000);
   j.state.lastEquity = 101000;
+  j.state.pick = { symbol: 'TQQQ', shares: 10 };
   j.save();
   const restarted = new Journal(dir);
   restarted.startDay('2026-12-28', 95000);
   assert.equal(restarted.state.anchorEquity, 100000);
+  assert.equal(restarted.state.pick.symbol, 'TQQQ');
   restarted.startDay('2026-12-29', 95000);
   assert.equal(restarted.state.anchorEquity, 101000);
+  assert.equal(restarted.state.pick, null);
 });
